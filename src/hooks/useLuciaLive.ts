@@ -9,6 +9,15 @@ export interface TranscriptMessage {
   text: string;
 }
 
+interface ServerEventPayload {
+  type: string;
+  sessionId?: string;
+  data?: string;
+  text?: string;
+  message?: string;
+  reason?: string;
+}
+
 function pcmFloat32ToBase64(float32: Float32Array): string {
   const buffer = new ArrayBuffer(float32.length * 2);
   const view = new DataView(buffer);
@@ -60,7 +69,13 @@ export function useLuciaLive() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [transcript, setTranscript] = useState<TranscriptMessage[]>([]);
 
+  const transportRef = useRef<"none" | "ws" | "sse">("none");
   const wsRef = useRef<WebSocket | null>(null);
+  const sseRef = useRef<EventSource | null>(null);
+  const sseSessionIdRef = useRef<string | null>(null);
+  const sseSendQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const handshakeTimerRef = useRef<number | null>(null);
+
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -73,15 +88,14 @@ export function useLuciaLive() {
   const speakingTimerRef = useRef<number | null>(null);
 
   const appendTranscriptChunk = useCallback((speaker: "visitor" | "lucia", chunk: string) => {
-    const clean = chunk;
-    if (!clean) return;
+    if (!chunk) return;
     setTranscript((prev) => {
       const last = prev[prev.length - 1];
       if (last && last.speaker === speaker) {
         const updated = [...prev];
         updated[updated.length - 1] = {
           ...last,
-          text: last.text + clean,
+          text: last.text + chunk,
         };
         return updated;
       }
@@ -90,7 +104,7 @@ export function useLuciaLive() {
         {
           id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
           speaker,
-          text: clean,
+          text: chunk,
         },
       ];
     });
@@ -111,56 +125,81 @@ export function useLuciaLive() {
     setOutputLevel(0);
   }, []);
 
-  const playOutputChunk = useCallback(
-    (base64Pcm: string) => {
-      const ctx = outputCtxRef.current;
-      if (!ctx) return;
+  const playOutputChunk = useCallback((base64Pcm: string) => {
+    const ctx = outputCtxRef.current;
+    if (!ctx) return;
 
-      if (ctx.state === "suspended") {
-        void ctx.resume();
+    if (ctx.state === "suspended") {
+      void ctx.resume();
+    }
+
+    const samples = base64PcmToFloat32(base64Pcm);
+    if (samples.length === 0) return;
+
+    const audioBuffer = ctx.createBuffer(1, samples.length, 24000);
+    audioBuffer.getChannelData(0).set(samples);
+
+    const source = ctx.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(ctx.destination);
+
+    const now = ctx.currentTime;
+    const startTime = Math.max(now + 0.02, nextStartTimeRef.current);
+    nextStartTimeRef.current = startTime + audioBuffer.duration;
+
+    activeSourcesRef.current.add(source);
+    setIsSpeaking(true);
+    setOutputLevel(computeRms(samples));
+
+    if (speakingTimerRef.current) {
+      window.clearTimeout(speakingTimerRef.current);
+    }
+
+    source.onended = () => {
+      activeSourcesRef.current.delete(source);
+      if (activeSourcesRef.current.size === 0) {
+        speakingTimerRef.current = window.setTimeout(() => {
+          if (activeSourcesRef.current.size === 0) {
+            setIsSpeaking(false);
+            setOutputLevel(0);
+          }
+        }, 120);
       }
+    };
 
-      const samples = base64PcmToFloat32(base64Pcm);
-      if (samples.length === 0) return;
+    source.start(startTime);
+  }, []);
 
-      const audioBuffer = ctx.createBuffer(1, samples.length, 24000);
-      audioBuffer.getChannelData(0).set(samples);
+  const sendControlPayload = useCallback((payload: Record<string, unknown>) => {
+    if (transportRef.current === "ws" && wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(payload));
+      return;
+    }
 
-      const source = ctx.createBufferSource();
-      source.buffer = audioBuffer;
-      source.connect(ctx.destination);
-
-      const now = ctx.currentTime;
-      const startTime = Math.max(now + 0.02, nextStartTimeRef.current);
-      nextStartTimeRef.current = startTime + audioBuffer.duration;
-
-      activeSourcesRef.current.add(source);
-      setIsSpeaking(true);
-      setOutputLevel(computeRms(samples));
-
-      if (speakingTimerRef.current) {
-        window.clearTimeout(speakingTimerRef.current);
-      }
-
-      source.onended = () => {
-        activeSourcesRef.current.delete(source);
-        if (activeSourcesRef.current.size === 0) {
-          speakingTimerRef.current = window.setTimeout(() => {
-            if (activeSourcesRef.current.size === 0) {
-              setIsSpeaking(false);
-              setOutputLevel(0);
-            }
-          }, 120);
-        }
-      };
-
-      source.start(startTime);
-    },
-    []
-  );
+    if (transportRef.current === "sse" && sseSessionIdRef.current) {
+      const sessionId = sseSessionIdRef.current;
+      sseSendQueueRef.current = sseSendQueueRef.current
+        .then(async () => {
+          if (transportRef.current !== "sse" || sseSessionIdRef.current !== sessionId) return;
+          await fetch("/api/live/input", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sessionId, ...payload }),
+          });
+        })
+        .catch(() => {
+          // Ignore transient chunk drop on teardown
+        });
+    }
+  }, []);
 
   const cleanupResources = useCallback(() => {
     stopQueuedOutput();
+
+    if (handshakeTimerRef.current) {
+      window.clearTimeout(handshakeTimerRef.current);
+      handshakeTimerRef.current = null;
+    }
 
     if (speakingTimerRef.current) {
       window.clearTimeout(speakingTimerRef.current);
@@ -202,27 +241,168 @@ export function useLuciaLive() {
     }
 
     if (wsRef.current) {
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
       try {
-        if (wsRef.current.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "stop" }));
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "stop" }));
         }
-        wsRef.current.close();
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(1000, "Client closed");
+        }
       } catch {
         // Ignore
       }
-      wsRef.current = null;
     }
 
+    if (sseRef.current) {
+      const sse = sseRef.current;
+      sseRef.current = null;
+      sse.onopen = null;
+      sse.onmessage = null;
+      sse.onerror = null;
+      sse.close();
+    }
+
+    if (sseSessionIdRef.current) {
+      const sessionId = sseSessionIdRef.current;
+      sseSessionIdRef.current = null;
+      void fetch("/api/live/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sessionId, type: "stop" }),
+        keepalive: true,
+      }).catch(() => {
+        // Ignore teardown error
+      });
+    }
+
+    transportRef.current = "none";
     setInputLevel(0);
     setOutputLevel(0);
     setIsSpeaking(false);
   }, [stopQueuedOutput]);
 
+  const attachMicPipeline = useCallback(() => {
+    const stream = streamRef.current;
+    const ctx = inputCtxRef.current;
+    if (!stream || !ctx || processorRef.current) return;
+
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    sourceRef.current = source;
+    processorRef.current = processor;
+
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    processor.onaudioprocess = (audioEvent) => {
+      if (isMutedRef.current || transportRef.current === "none") {
+        setInputLevel(0);
+        return;
+      }
+      const channelData = audioEvent.inputBuffer.getChannelData(0);
+      setInputLevel(computeRms(channelData));
+      const base64 = pcmFloat32ToBase64(channelData);
+      sendControlPayload({ type: "audio", data: base64 });
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(ctx.destination);
+  }, [sendControlPayload]);
+
+  const handleServerPayload = useCallback(
+    (msg: ServerEventPayload, initialPrompt?: string) => {
+      if (msg.type === "session" && msg.sessionId) {
+        sseSessionIdRef.current = msg.sessionId;
+      } else if (msg.type === "ready") {
+        if (handshakeTimerRef.current) {
+          window.clearTimeout(handshakeTimerRef.current);
+          handshakeTimerRef.current = null;
+        }
+        setConnectionState("live");
+        attachMicPipeline();
+
+        const openingPrompt =
+          initialPrompt ??
+          "Présente-toi brièvement comme Lucia, l'assistante de Fadel EL KAHL, et accueille le visiteur avec chaleur.";
+        sendControlPayload({ type: "text", text: openingPrompt });
+
+        if (initialPrompt) {
+          setTranscript((prev) => [
+            ...prev,
+            {
+              id: `${Date.now()}-visitor`,
+              speaker: "visitor",
+              text: initialPrompt,
+            },
+          ]);
+        }
+      } else if (msg.type === "audio" && msg.data) {
+        playOutputChunk(msg.data);
+      } else if (msg.type === "inputTranscript" && msg.text) {
+        appendTranscriptChunk("visitor", msg.text);
+      } else if (msg.type === "outputTranscript" && msg.text) {
+        appendTranscriptChunk("lucia", msg.text);
+      } else if (msg.type === "interrupted") {
+        stopQueuedOutput();
+      } else if (msg.type === "error") {
+        setErrorMessage(msg.message || "Erreur lors de l'échange vocal.");
+        setConnectionState("error");
+        cleanupResources();
+      } else if (msg.type === "closed") {
+        setConnectionState("idle");
+        cleanupResources();
+      }
+    },
+    [
+      appendTranscriptChunk,
+      attachMicPipeline,
+      cleanupResources,
+      playOutputChunk,
+      sendControlPayload,
+      stopQueuedOutput,
+    ]
+  );
+
+  const connectViaSse = useCallback(
+    (initialPrompt?: string) => {
+      transportRef.current = "sse";
+      sseSendQueueRef.current = Promise.resolve();
+      const sse = new EventSource(
+        `/api/live/stream?lang=${encodeURIComponent(languageRef.current)}`
+      );
+      sseRef.current = sse;
+
+      sse.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as ServerEventPayload;
+          handleServerPayload(msg, initialPrompt);
+        } catch {
+          // Ignore malformed SSE event
+        }
+      };
+
+      sse.onerror = () => {
+        if (sseRef.current !== sse) return;
+        setErrorMessage("Impossible d'établir la connexion avec le studio vocal.");
+        setConnectionState("error");
+        cleanupResources();
+      };
+    },
+    [cleanupResources, handleServerPayload]
+  );
+
   const startSession = useCallback(
     async (initialPrompt?: string) => {
       if (connectionState === "connecting" || connectionState === "live") {
-        if (initialPrompt && wsRef.current?.readyState === WebSocket.OPEN) {
-          wsRef.current.send(JSON.stringify({ type: "text", text: initialPrompt }));
+        if (initialPrompt && transportRef.current !== "none") {
+          sendControlPayload({ type: "text", text: initialPrompt });
           setTranscript((prev) => [
             ...prev,
             {
@@ -247,9 +427,8 @@ export function useLuciaLive() {
         if (inputCtx.state === "suspended") await inputCtx.resume();
         if (outputCtx.state === "suspended") await outputCtx.resume();
 
-        let stream: MediaStream | null = null;
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
+          const stream = await navigator.mediaDevices.getUserMedia({
             audio: {
               echoCancellation: true,
               noiseSuppression: true,
@@ -258,7 +437,6 @@ export function useLuciaLive() {
           });
           streamRef.current = stream;
         } catch {
-          // Allow text-triggered audio playback even if microphone permission is unavailable
           setIsMuted(true);
           isMutedRef.current = true;
           if (!initialPrompt) {
@@ -268,93 +446,81 @@ export function useLuciaLive() {
           }
         }
 
+        // Try WebSocket first; if blocked by a deployment proxy before ready, fall back seamlessly to SSE + HTTP POST
         const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const ws = new WebSocket(
           `${protocol}//${window.location.host}/api/live?lang=${encodeURIComponent(languageRef.current)}`
         );
         wsRef.current = ws;
+        transportRef.current = "ws";
+
+        let wsReady = false;
+        let fellBackToSse = false;
+
+        const triggerSseFallback = () => {
+          if (fellBackToSse || wsReady) return;
+          fellBackToSse = true;
+          if (handshakeTimerRef.current) {
+            window.clearTimeout(handshakeTimerRef.current);
+            handshakeTimerRef.current = null;
+          }
+          if (wsRef.current === ws) {
+            wsRef.current = null;
+          }
+          ws.onopen = null;
+          ws.onmessage = null;
+          ws.onerror = null;
+          ws.onclose = null;
+          try {
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              ws.close();
+            }
+          } catch {
+            // Ignore
+          }
+          connectViaSse(initialPrompt);
+        };
+
+        handshakeTimerRef.current = window.setTimeout(() => {
+          if (!wsReady) {
+            triggerSseFallback();
+          }
+        }, 3500);
 
         ws.onmessage = (event) => {
           try {
-            const msg = JSON.parse(event.data as string) as {
-              type: string;
-              data?: string;
-              text?: string;
-              message?: string;
-              reason?: string;
-            };
-
+            const msg = JSON.parse(event.data as string) as ServerEventPayload;
             if (msg.type === "ready") {
-              setConnectionState("live");
-
-              if (stream && inputCtxRef.current) {
-                const source = inputCtxRef.current.createMediaStreamSource(stream);
-                const processor = inputCtxRef.current.createScriptProcessor(4096, 1, 1);
-                sourceRef.current = source;
-                processorRef.current = processor;
-
-                const silentGain = inputCtxRef.current.createGain();
-                silentGain.gain.value = 0;
-
-                processor.onaudioprocess = (audioEvent) => {
-                  if (isMutedRef.current || wsRef.current?.readyState !== WebSocket.OPEN) {
-                    setInputLevel(0);
-                    return;
-                  }
-                  const channelData = audioEvent.inputBuffer.getChannelData(0);
-                  setInputLevel(computeRms(channelData));
-                  const base64 = pcmFloat32ToBase64(channelData);
-                  wsRef.current.send(JSON.stringify({ type: "audio", data: base64 }));
-                };
-
-                source.connect(processor);
-                processor.connect(silentGain);
-                silentGain.connect(inputCtxRef.current.destination);
-              }
-
-              const openingPrompt =
-                initialPrompt ??
-                "Présente-toi brièvement comme Lucia, l'assistante de Fadel EL KAHL, et accueille le visiteur avec chaleur.";
-              ws.send(JSON.stringify({ type: "text", text: openingPrompt }));
-              if (initialPrompt) {
-                setTranscript((prev) => [
-                  ...prev,
-                  {
-                    id: `${Date.now()}-visitor`,
-                    speaker: "visitor",
-                    text: initialPrompt,
-                  },
-                ]);
-              }
-            } else if (msg.type === "audio" && msg.data) {
-              playOutputChunk(msg.data);
-            } else if (msg.type === "inputTranscript" && msg.text) {
-              appendTranscriptChunk("visitor", msg.text);
-            } else if (msg.type === "outputTranscript" && msg.text) {
-              appendTranscriptChunk("lucia", msg.text);
-            } else if (msg.type === "interrupted") {
-              stopQueuedOutput();
-            } else if (msg.type === "error") {
-              setErrorMessage(msg.message || "Erreur lors de l'échange vocal.");
-              setConnectionState("error");
-              cleanupResources();
-            } else if (msg.type === "closed") {
-              setConnectionState("idle");
-              cleanupResources();
+              wsReady = true;
             }
+            handleServerPayload(msg, initialPrompt);
           } catch {
             // Ignore malformed messages
           }
         };
 
         ws.onerror = () => {
-          setErrorMessage("Connexion WebSocket interrompue avec le studio vocal.");
+          if (!wsReady) {
+            triggerSseFallback();
+            return;
+          }
+          setErrorMessage("Connexion vocale interrompue avec le studio.");
           setConnectionState("error");
           cleanupResources();
         };
 
-        ws.onclose = () => {
-          setConnectionState((curr) => (curr === "error" ? "error" : "idle"));
+        ws.onclose = (event) => {
+          if (wsRef.current !== ws) return;
+          if (!wsReady && !fellBackToSse) {
+            triggerSseFallback();
+            return;
+          }
+          if (event.code !== 1000 && event.code !== 1005) {
+            setErrorMessage(event.reason || "Connexion vocale interrompue avec le studio.");
+            setConnectionState("error");
+          } else {
+            setConnectionState((curr) => (curr === "error" ? "error" : "idle"));
+          }
           cleanupResources();
         };
       } catch (err: unknown) {
@@ -367,7 +533,7 @@ export function useLuciaLive() {
         cleanupResources();
       }
     },
-    [appendTranscriptChunk, cleanupResources, connectionState, playOutputChunk, stopQueuedOutput]
+    [cleanupResources, connectionState, connectViaSse, handleServerPayload, sendControlPayload]
   );
 
   const stopSession = useCallback(() => {
@@ -389,12 +555,12 @@ export function useLuciaLive() {
       const trimmed = text.trim();
       if (!trimmed) return;
 
-      if (connectionState !== "live" || wsRef.current?.readyState !== WebSocket.OPEN) {
+      if (connectionState !== "live" || transportRef.current === "none") {
         await startSession(trimmed);
         return;
       }
 
-      wsRef.current.send(JSON.stringify({ type: "text", text: trimmed }));
+      sendControlPayload({ type: "text", text: trimmed });
       setTranscript((prev) => [
         ...prev,
         {
@@ -404,16 +570,19 @@ export function useLuciaLive() {
         },
       ]);
     },
-    [connectionState, startSession]
+    [connectionState, sendControlPayload, startSession]
   );
 
-  const setLanguageMode = useCallback((mode: LanguageMode) => {
-    setLanguageModeState(mode);
-    languageRef.current = mode;
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(JSON.stringify({ type: "context", language: mode }));
-    }
-  }, []);
+  const setLanguageMode = useCallback(
+    (mode: LanguageMode) => {
+      setLanguageModeState(mode);
+      languageRef.current = mode;
+      if (transportRef.current !== "none") {
+        sendControlPayload({ type: "context", language: mode });
+      }
+    },
+    [sendControlPayload]
+  );
 
   const clearTranscript = useCallback(() => {
     setTranscript([]);
