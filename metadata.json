@@ -1,0 +1,6 @@
+{
+  "name": "Fadel EL KAHL — Lucia, Assistante Vocale",
+  "description": "Assistante vocale multilingue de Fadel EL KAHL (Key Account Manager), dotée d'une voix féminine professionnelle à l'accent marseillais en français, espagnol, portugais et arabe marocain.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
